@@ -26,6 +26,13 @@ def message(value):
     return value
 
 
+def address(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        raise ValueError('expected 1–128 characters of storage address')
+    value.encode('utf-8')
+    return value
+
+
 def fingerprint(rows):
     return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode()).hexdigest()
 
@@ -40,6 +47,7 @@ class Partition:
                 CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY CHECK(id=1), cutoff INTEGER, head INTEGER);
                 INSERT OR IGNORE INTO state VALUES(1,0,0);
                 CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS route(id INTEGER PRIMARY KEY CHECK(id=1), cold TEXT, head INTEGER);
             ''')
 
     def connect(self):
@@ -71,8 +79,37 @@ class Partition:
             cutoff, head = self.state(db)
             return {'cutoff': cutoff, 'head': head, 'rows': self.rows(db, start, end)}
 
+    def route(self):
+        with self.transaction() as db:
+            row = db.execute('SELECT cold,head FROM route WHERE id=1').fetchone()
+            if not row:
+                return {'cold': None, 'head': self.state(db)[0]}
+            return {'cold': row[0], 'head': row[1]}
+
+    def install(self, cold, head):
+        address(cold)
+        position(head)
+        with self.transaction(writer=True) as db:
+            cutoff, current = self.state(db)
+            if head < cutoff or head > current:
+                raise Conflict('cold target does not cover the unsaved hot prefix')
+            db.execute('INSERT INTO route VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET cold=excluded.cold,'
+                       'head=excluded.head', (cold, head))
+            return {'cold': cold, 'head': head}
+
 
 class Hot(Partition):
+    def read(self, start, end):
+        position(start)
+        position(end)
+        if not 0 <= end - start <= PAGE:
+            raise ValueError('requested range exceeds page size')
+        with self.transaction() as db:
+            cutoff, head = self.state(db)
+            route = db.execute('SELECT cold FROM route WHERE id=1').fetchone()
+            return {'cutoff': cutoff, 'head': head, 'rows': self.rows(db, start, end),
+                    'cold': route[0] if route else None}
+
     def append(self, text):
         message(text)
         with self.transaction(writer=True) as db:
@@ -88,18 +125,27 @@ class Hot(Partition):
             end = min(cutoff + PAGE, head)
             return {'start': cutoff, 'end': end, 'rows': self.rows(db, cutoff, end)}
 
-    def trim(self, start, end, checksum):
+    def trim(self, start, end, checksum, cold=None):
         position(start)
         position(end)
         if not 1 <= end - start <= PAGE:
             raise ValueError('invalid trim extent')
+        if cold is not None:
+            address(cold)
         with self.transaction(writer=True) as db:
             cutoff, head = self.state(db)
             rows = self.rows(db, start, end)
+            # The routed cold store only holds records through route.head. A trim from
+            # any other store may not remove hot records the routed store lacks.
+            route = db.execute('SELECT cold,head FROM route WHERE id=1').fetchone()
+            if route and cold is not None and route[0] != cold and end > route[1]:
+                raise Conflict('trim exceeds what the routed cold store holds')
             if cutoff != start or end > head or len(rows) != end - start or fingerprint(rows) != checksum:
                 raise Conflict('hot prefix no longer matches cold receipt')
             db.execute('DELETE FROM records WHERE seq<=?', (end,))
             db.execute('UPDATE state SET cutoff=?', (end,))
+            if route and route[0] == cold:
+                db.execute('UPDATE route SET head=? WHERE id=1', (max(route[1], end),))
             return end
 
 

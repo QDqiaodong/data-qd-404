@@ -34,3 +34,30 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(Conflict):
                 cold.ingest(1, [[2, 'gap']])
             self.assertEqual(cold.read(0, 4)['head'], 0)
+
+    def test_route_install_is_atomic_and_durable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hot = Hot(Path(tmp) / 'hot')
+            self.assertEqual(hot.route(), {'cold': None, 'head': 0})
+            for n in range(4):
+                hot.append(f'body-{n}')
+            self.assertEqual(hot.install('new:1', 4), {'cold': 'new:1', 'head': 4})
+            self.assertEqual(Hot(Path(tmp) / 'hot').route(), {'cold': 'new:1', 'head': 4})
+            with self.assertRaises(Conflict):
+                hot.install('new:1', 5)
+            self.assertEqual(hot.route(), {'cold': 'new:1', 'head': 4})
+
+    def test_stale_trim_cannot_outrun_the_routed_cold_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hot = Hot(Path(tmp) / 'hot')
+            for n in range(4):
+                hot.append(f'body-{n}')
+            rows = hot.export()['rows']
+            receipt = Cold(Path(tmp) / 'cold').ingest(0, rows)
+            # Only seq 1-2 are routed to the new store; an old-store trim would
+            # remove hot records the new store has not retained.
+            hot.install('new:1', 2)
+            with self.assertRaises(Conflict):
+                hot.trim(0, 4, receipt['digest'], cold='old:1')
+            self.assertEqual(hot.read(0, 4)['rows'], rows)
+            self.assertEqual(hot.trim(0, 4, receipt['digest'], cold='new:1'), 4)
