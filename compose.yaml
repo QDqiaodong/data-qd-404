@@ -1,0 +1,28 @@
+x-default: &default
+  image: ${DIAGNOSTIC_IMAGE:-solo-lite-verifier:20261126-v3}
+  pull_policy: never
+  read_only: true
+  init: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /project
+  volumes: [.:/project:ro]
+  networks: [local]
+  entrypoint: [python3, -B]
+services:
+  hot:
+    <<: *default
+    command: [service.py, hot, /tmp/hot.sqlite, --bind, 0.0.0.0]
+  cold:
+    <<: *default
+    command: [service.py, cold, /tmp/cold.sqlite, --bind, 0.0.0.0]
+  gateway:
+    <<: *default
+    command: [service.py, gateway, 'hot:8080', --cold, 'cold:8080', --bind, 0.0.0.0]
+  client:
+    <<: *default
+    command: [demo.py, 'hot:8080', 'cold:8080', 'gateway:8080']
+networks:
+  local:
+    internal: true
