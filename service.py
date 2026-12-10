@@ -2,20 +2,28 @@
 
 import argparse
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Condition, Lock
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
-from storage import Cold, Conflict, Hot, PAGE, address, fingerprint
+from storage import (Cold, Conflict, Gone, Hot, PAGE, address, fingerprint,
+                     hold_id, hold_range, position)
 
 CUTOVER_TIMEOUT = 30
+GC_TIMEOUT = 30
+HOLD_PATH_RE = re.compile(r'/holds/([^/]+)\Z')
+HOLD_RECORDS_PATH_RE = re.compile(r'/holds/([^/]+)/records\Z')
 
 
-def request(address_, path, payload=None, timeout=5):
+def request(address_, path, payload=None, timeout=5, method=None):
     data = json.dumps(payload).encode() if payload is not None else None
-    with urlopen(Request(f'http://{address_}{path}', data=data), timeout=timeout) as response:
+    if method is None:
+        method = 'POST' if data is not None else 'GET'
+    with urlopen(Request(f'http://{address_}{path}', data=data, method=method),
+                 timeout=timeout) as response:
         return json.load(response)
 
 
@@ -84,8 +92,16 @@ class Gateway:
             raise Conflict('hot and cold range is incomplete')
         return rows
 
+    def retention_through(self):
+        return request(self.hot, uri(0, 0), timeout=CUTOVER_TIMEOUT).get('retention') or 0
+
     def cutover(self, target):
         address(target)
+        # Once a retention boundary has advanced, expired bodies may already have
+        # been reclaimed from the routed cold store, so a different target cannot
+        # be proven contiguous. Repeating the current cold store stays idempotent.
+        if self.retention_through() > 0 and self.current_cold() != target:
+            raise Conflict('retention has advanced; replacing the cold store is rejected')
         with self.swapping:
             while self.cutover_pending == target:
                 self.swapping.wait()
@@ -142,15 +158,58 @@ class Gateway:
                 return {'cold': target}
         raise Conflict('hot log kept moving during cutover')
 
-    def read(self, start, end):
-        snapshot = request(self.hot, uri(start, end))
+    def fetch_rows(self, start, end, snapshot=None):
+        snapshot = snapshot or request(self.hot, uri(start, end))
         cold = snapshot.get('cold') or self.current_cold()
         cutoff = snapshot['cutoff']
         archived = request(cold, uri(start, min(end, cutoff)))['rows'] if start < cutoff else []
-        rows = archived + snapshot['rows']
+        return archived + snapshot['rows']
+
+    def read(self, start, end):
+        snapshot = request(self.hot, uri(start, end))
+        through = snapshot.get('retention') or 0
+        # Any touch of an expired sequence is 410, even when the page also holds
+        # live records or an active investigation covers the expired ones.
+        if end > start and start < through:
+            raise Gone(f'records up to sequence {through} have expired')
+        rows = self.fetch_rows(start, end, snapshot)
         if [row[0] for row in rows] != list(range(start + 1, min(end, snapshot['head']) + 1)):
             raise Conflict('hot and cold range is incomplete')
-        return {'rows': rows, 'cutoff': cutoff, 'head': snapshot['head']}
+        return {'rows': rows, 'cutoff': snapshot['cutoff'], 'head': snapshot['head']}
+
+    def register_hold(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError('expected request object')
+        hid = hold_id(payload.get('id'))
+        start, end = hold_range(payload.get('start'), payload.get('end'))
+        return request(self.hot, '/holds', {'id': hid, 'start': start, 'end': end},
+                       timeout=GC_TIMEOUT)
+
+    def hold_records(self, hid):
+        hold = request(self.hot, '/holds/' + quote(hid, safe=''), timeout=GC_TIMEOUT)
+        start, end = hold['start'], hold['end']
+        rows = self.fetch_rows(start, end)
+        if [row[0] for row in rows] != list(range(start + 1, end + 1)):
+            raise Conflict('investigation range is incomplete')
+        return {'rows': rows}
+
+    def release_hold(self, hid):
+        return request(self.hot, '/holds/' + quote(hid, safe=''), method='DELETE',
+                       timeout=GC_TIMEOUT)
+
+    def retention(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError('expected request object')
+        through = payload.get('through')
+        position(through)
+        committed = request(self.hot, '/retention', {'through': through},
+                            timeout=GC_TIMEOUT)
+        # Reclaim inside the same call so a successful response has already
+        # returned the expired, unprotected bodies' disk allocation.
+        request(self.cold, '/gc',
+                {'through': committed['through'], 'holds': committed['holds']},
+                timeout=GC_TIMEOUT)
+        return {'through': committed['through']}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -163,11 +222,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.respond()
 
+    def do_DELETE(self):
+        self.respond()
+
     def respond(self):
         try:
             result, code = self.route(), 200
         except KeyError:
             result, code = {'error': 'unknown endpoint'}, 404
+        except Gone as error:
+            result, code = {'error': str(error)}, 410
         except Conflict as error:
             result, code = {'error': str(error)}, 409
         except (ValueError, RecursionError) as error:
@@ -216,14 +280,43 @@ class Handler(BaseHTTPRequestHandler):
             if operation == ('POST', '/route'):
                 body = self.body()
                 return store.install(body.get('cold'), body.get('head'))
+            if operation == ('POST', '/holds'):
+                body = self.body()
+                return store.register_hold(body.get('id'), body.get('start'), body.get('end'))
+            if operation == ('POST', '/retention'):
+                body = self.body()
+                return store.set_retention(body.get('through'))
+            match = HOLD_PATH_RE.fullmatch(url.path)
+            if match is not None and self.command in ('GET', 'DELETE'):
+                hid = unquote(match.group(1))
+                if self.command == 'GET':
+                    hold = store.get_hold(hid)
+                    if hold is None:
+                        raise KeyError(url.path)
+                    return hold
+                return store.release_hold(hid)
         elif isinstance(store, Cold):
             if operation == ('POST', '/ingest'):
                 body = self.body()
                 return store.ingest(body.get('start'), body.get('rows'))
-        elif operation == ('POST', '/cold-cutover'):
-            return store.cutover(self.body().get('cold'))
-        elif operation == ('POST', '/archive'):
-            return store.archive()
+            if operation == ('POST', '/gc'):
+                body = self.body()
+                return store.gc_expired(body.get('through'), body.get('holds'))
+        elif isinstance(store, Gateway):
+            if operation == ('POST', '/holds'):
+                return store.register_hold(self.body())
+            if operation == ('POST', '/retention'):
+                return store.retention(self.body())
+            match = HOLD_RECORDS_PATH_RE.fullmatch(url.path)
+            if self.command == 'GET' and match is not None:
+                return store.hold_records(unquote(match.group(1)))
+            match = HOLD_PATH_RE.fullmatch(url.path)
+            if self.command == 'DELETE' and match is not None:
+                return store.release_hold(unquote(match.group(1)))
+            if operation == ('POST', '/cold-cutover'):
+                return store.cutover(self.body().get('cold'))
+            if operation == ('POST', '/archive'):
+                return store.archive()
         raise KeyError(url.path)
 
 
