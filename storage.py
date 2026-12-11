@@ -9,7 +9,9 @@ from contextlib import closing, contextmanager
 PAGE = 32
 MAX_SEQ = 2**63 - 2
 MAX_HOLDS = 16
+MAX_BATCH_FRAMES = 2048
 HOLD_ID_RE = re.compile(r'[a-z0-9-]{1,48}\Z')
+BATCH_KEY_RE = re.compile(r'[a-z0-9-]{1,48}\Z')
 
 
 class Conflict(ValueError):
@@ -47,6 +49,40 @@ def message(value):
     return value
 
 
+def batch_key(value):
+    if not isinstance(value, str) or BATCH_KEY_RE.fullmatch(value) is None:
+        raise ValueError('invalid batch device or id')
+    return value
+
+
+def batch_frames(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_BATCH_FRAMES:
+        raise ValueError('a batch must carry 1–2048 ordered frames')
+    return [message(frame) for frame in value]
+
+
+def batch_meta(value):
+    """Validate the per-page batch descriptors carried by an export page."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError('invalid batch descriptors')
+    result = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError('invalid batch descriptors')
+        device, bid = batch_key(item.get('device')), batch_key(item.get('id'))
+        first, last = position(item.get('first_seq')), position(item.get('last_seq'))
+        digest = item.get('digest')
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('invalid batch digest')
+        if not 1 <= first <= last:
+            raise ValueError('invalid batch sequence span')
+        result.append({'device': device, 'id': bid, 'first_seq': first,
+                       'last_seq': last, 'digest': digest})
+    return result
+
+
 def address(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 128:
         raise ValueError('expected 1–128 characters of storage address')
@@ -71,6 +107,10 @@ class Partition:
                 CREATE TABLE IF NOT EXISTS route(id INTEGER PRIMARY KEY CHECK(id=1), cold TEXT, head INTEGER);
                 CREATE TABLE IF NOT EXISTS holds(id TEXT PRIMARY KEY, start INTEGER NOT NULL, end INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS retention(id INTEGER PRIMARY KEY CHECK(id=1), through INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS batches(
+                    device TEXT NOT NULL, id TEXT NOT NULL,
+                    first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
+                    digest TEXT NOT NULL, PRIMARY KEY(device, id));
             ''')
 
     def connect(self):
@@ -216,11 +256,43 @@ class Hot(Partition):
             db.execute('UPDATE state SET head=?', (seq,))
             return seq
 
+    def append_batch(self, device, bid, frames):
+        device, bid = batch_key(device), batch_key(bid)
+        frames = batch_frames(frames)
+        digest = fingerprint([[0, frame] for frame in frames])
+        with self.transaction(writer=True) as db:
+            _, head = self.state(db)
+            registered = db.execute(
+                'SELECT first_seq,last_seq,digest FROM batches WHERE device=? AND id=?',
+                (device, bid)).fetchone()
+            if registered is not None:
+                # A retransmitted sweep is answered with the original interval and
+                # never allocates new sequences; a different body or order conflicts.
+                first, last, stored = registered
+                if stored != digest:
+                    raise Conflict('batch id is already bound to different frames')
+                return {'first': first, 'last': last}
+            first = position(head + 1)
+            last = position(first + len(frames) - 1)
+            db.executemany('INSERT INTO records VALUES(?,?)',
+                           ((first + offset, frame) for offset, frame in enumerate(frames)))
+            db.execute('UPDATE state SET head=?', (last,))
+            db.execute('INSERT INTO batches VALUES(?,?,?,?,?)',
+                       (device, bid, first, last, digest))
+            return {'first': first, 'last': last}
+
     def export(self):
         with self.transaction() as db:
             cutoff, head = self.state(db)
             end = min(cutoff + PAGE, head)
-            return {'start': cutoff, 'end': end, 'rows': self.rows(db, cutoff, end)}
+            rows = self.rows(db, cutoff, end)
+            descriptors = [dict(device=row[0], id=row[1], first_seq=row[2],
+                                last_seq=row[3], digest=row[4])
+                           for row in db.execute(
+                               'SELECT device,id,first_seq,last_seq,digest FROM batches '
+                               'WHERE last_seq>? AND last_seq<=? ORDER BY last_seq',
+                               (cutoff, end))]
+            return {'start': cutoff, 'end': end, 'rows': rows, 'batches': descriptors}
 
     def trim(self, start, end, checksum, cold=None):
         position(start)
@@ -247,7 +319,7 @@ class Hot(Partition):
 
 
 class Cold(Partition):
-    def ingest(self, start, rows):
+    def ingest(self, start, rows, batches=None):
         position(start)
         if not isinstance(rows, list) or not 1 <= len(rows) <= PAGE:
             raise ValueError('invalid archive page size')
@@ -255,6 +327,7 @@ class Cold(Partition):
             if not isinstance(row, list) or len(row) != 2 or position(row[0]) != n:
                 raise ValueError('archive records are not contiguous')
             message(row[1])
+        descriptors = batch_meta(batches)
         end = start + len(rows)
         with self.transaction(writer=True) as db:
             _, head = self.state(db)
@@ -264,7 +337,72 @@ class Cold(Partition):
                 raise Conflict('cold prefix has a gap or divergent records')
             db.executemany('INSERT INTO records VALUES(?,?)', rows[overlap:])
             db.execute('UPDATE state SET head=?', (max(head, end),))
+            for descriptor in descriptors:
+                if not (start < descriptor['last_seq'] <= end):
+                    raise ValueError('batch descriptor does not belong to this page')
+                db.execute(
+                    'INSERT INTO batches VALUES(?,?,?,?,?) ON CONFLICT(device,id) DO UPDATE SET '
+                    'first_seq=excluded.first_seq,last_seq=excluded.last_seq,digest=excluded.digest',
+                    (descriptor['device'], descriptor['id'], descriptor['first_seq'],
+                     descriptor['last_seq'], descriptor['digest']))
         return {'start': start, 'end': end, 'digest': fingerprint(rows)}
+
+    def batch_span(self, device, bid):
+        """The registered span of a fully archived batch, or None while incomplete."""
+        batch_key(device)
+        batch_key(bid)
+        db = self.connect()
+        try:
+            batch = db.execute(
+                'SELECT first_seq,last_seq FROM batches WHERE device=? AND id=?',
+                (device, bid)).fetchone()
+            if batch is None:
+                return None
+            first, last = batch
+            _, head = self.state(db)
+            # A descriptor only lands with the page carrying the batch's final frame,
+            # and ingestion is contiguous, so head >= last means every frame is durable.
+            if head < last:
+                return None
+            count = db.execute('SELECT COUNT(*) FROM records WHERE seq>=? AND seq<=?',
+                               (first, last)).fetchone()[0]
+            if count != last - first + 1:
+                return None
+            return first, last
+        finally:
+            db.close()
+
+    def batch_descriptors(self, start, end):
+        """Batch descriptors whose final frame lives inside the page ``(start,end]``."""
+        position(start)
+        position(end)
+        with self.transaction() as db:
+            return [dict(device=row[0], id=row[1], first_seq=row[2],
+                         last_seq=row[3], digest=row[4])
+                    for row in db.execute(
+                        'SELECT device,id,first_seq,last_seq,digest FROM batches '
+                        'WHERE last_seq>? AND last_seq<=? ORDER BY last_seq',
+                        (start, end))]
+
+    def batch_rows(self, device, bid, chunk=PAGE):
+        """Yield ``[seq,body]`` rows of a complete batch in short read transactions.
+
+        Each chunk is fully fetched and its transaction closed before the rows are
+        handed out, so no read lock (and no whole-batch Python list) is held while a
+        slow client is backed up: another connection can run a truncating WAL
+        checkpoint inside the same pause.
+        """
+        span = self.batch_span(device, bid)
+        if span is None:
+            raise KeyError(f'/batches/{device}/{bid}')
+        first, last = span
+        for start in range(first - 1, last, chunk):
+            with self.transaction() as db:
+                page = [list(row) for row in db.execute(
+                    'SELECT seq,body FROM records WHERE seq>? AND seq<=? ORDER BY seq',
+                    (start, min(start + chunk, last)))]
+            for row in page:
+                yield row
 
     def gc_expired(self, through, holds):
         """Delete expired bodies except sequences covered by active holds, then reclaim."""

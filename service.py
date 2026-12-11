@@ -16,6 +16,8 @@ CUTOVER_TIMEOUT = 30
 GC_TIMEOUT = 30
 HOLD_PATH_RE = re.compile(r'/holds/([^/]+)\Z')
 HOLD_RECORDS_PATH_RE = re.compile(r'/holds/([^/]+)/records\Z')
+BATCH_PATH_RE = re.compile(r'/batches/([^/]+)/([^/]+)\Z')
+MAX_BATCH_BODY = 4 * 1024 * 1024
 
 
 def request(address_, path, payload=None, timeout=5, method=None):
@@ -64,7 +66,8 @@ class Gateway:
             if not rows:
                 return {'cutoff': start}
             expected = fingerprint(rows)
-            receipt = request(cold, '/ingest', {'start': start, 'rows': rows})
+            receipt = request(cold, '/ingest', {'start': start, 'rows': rows,
+                                                'batches': page.get('batches') or []})
             observed = request(cold, uri(start, end))['rows']
             if receipt != {'start': start, 'end': end, 'digest': expected} or observed != rows:
                 raise Conflict('cold storage did not return the exported prefix')
@@ -91,6 +94,18 @@ class Gateway:
         if [row[0] for row in rows] != list(range(start + 1, min(end, snapshot['head']) + 1)):
             raise Conflict('hot and cold range is incomplete')
         return rows
+
+    def page_descriptors(self, old, start, end, cutoff):
+        """Batch descriptors for a cutover page, from the hot export or old cold."""
+        if end > cutoff:
+            export = request(self.hot, '/export', timeout=CUTOVER_TIMEOUT)
+            if export['start'] == start:
+                return export.get('batches') or []
+        # Fully trimmed pages only exist in the routed cold store.
+        if old is None:
+            return []
+        return request(old, '/batch-meta',
+                       {'start': start, 'end': end}, timeout=CUTOVER_TIMEOUT)['batches']
 
     def retention_through(self):
         return request(self.hot, uri(0, 0), timeout=CUTOVER_TIMEOUT).get('retention') or 0
@@ -121,7 +136,7 @@ class Gateway:
     def move_cold(self, target):
         old = self.current_cold()
         for _ in range(8):
-            _, hot_head = state(self.hot, timeout=CUTOVER_TIMEOUT)
+            hot_cutoff, hot_head = state(self.hot, timeout=CUTOVER_TIMEOUT)
             target_head = state(target, timeout=CUTOVER_TIMEOUT)[1]
             if target_head > hot_head:
                 raise Conflict('cold target holds records beyond the acknowledged log')
@@ -131,11 +146,19 @@ class Gateway:
                 observed = request(target, uri(start, end), timeout=CUTOVER_TIMEOUT)['rows']
                 if observed != expected:
                     raise Conflict('cold target diverges from the confirmed log')
+                # Re-publish batch metadata for pages the target already holds.
+                descriptors = self.page_descriptors(old, start, end, hot_cutoff)
+                if descriptors:
+                    request(target, '/ingest',
+                            {'start': start, 'rows': observed, 'batches': descriptors},
+                            timeout=CUTOVER_TIMEOUT)
             start = target_head
             while start < hot_head:
                 end = min(start + PAGE, hot_head)
                 rows = self.source_rows(old, start, end)
-                receipt = request(target, '/ingest', {'start': start, 'rows': rows},
+                descriptors = self.page_descriptors(old, start, end, hot_cutoff)
+                receipt = request(target, '/ingest',
+                                  {'start': start, 'rows': rows, 'batches': descriptors},
                                   timeout=CUTOVER_TIMEOUT)
                 expected = {'start': start, 'end': end, 'digest': fingerprint(rows)}
                 if receipt != expected:
@@ -226,6 +249,12 @@ class Handler(BaseHTTPRequestHandler):
         self.respond()
 
     def respond(self):
+        # Cold batch reads stream straight from SQLite in short transactions; they
+        # need their own response path so the whole batch is never buffered here.
+        if self.command == 'GET' and isinstance(self.server.backend, Cold) \
+                and BATCH_PATH_RE.fullmatch(urlsplit(self.path).path) is not None:
+            self.serve_batch()
+            return
         try:
             result, code = self.route(), 200
         except KeyError:
@@ -248,9 +277,63 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def serve_batch(self):
+        match = BATCH_PATH_RE.fullmatch(urlsplit(self.path).path)
+        device, bid = unquote(match.group(1)), unquote(match.group(2))
+        try:
+            stream = self.server.backend.batch_rows(device, bid)
+            first = next(stream)
+        except KeyError:
+            body = json.dumps({'error': 'batch is not fully archived yet'}).encode()
+            self.send_response(404)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        except (ValueError, RecursionError) as error:
+            body = json.dumps({'error': str(error)}).encode()
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson')
+        # HTTP/1.0 with Connection: close lets the stream end at EOF without
+        # buffering the batch to compute a content length.
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(json.dumps(first, separators=(',', ':')).encode())
+        self.wfile.write(b'\n')
+        for row in stream:
+            self.wfile.write(json.dumps(row, separators=(',', ':')).encode())
+            self.wfile.write(b'\n')
+
     def body(self):
         length = int(self.headers.get('Content-Length', '0'))
         if not 1 <= length <= 65536:
+            raise ValueError('invalid request length')
+        data = json.loads(self.rfile.read(length))
+        if not isinstance(data, dict):
+            raise ValueError('expected request object')
+        return data
+
+    def batch_body(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            raise ValueError('invalid request length')
+        if not 1 <= length <= MAX_BATCH_BODY:
+            # Drain the request so the 400 response can still be delivered instead
+            # of the client receiving a connection reset on an unread body.
+            remaining = max(0, length)
+            while remaining:
+                swallowed = self.rfile.read(min(remaining, 65536))
+                if not swallowed:
+                    break
+                remaining -= len(swallowed)
             raise ValueError('invalid request length')
         data = json.loads(self.rfile.read(length))
         if not isinstance(data, dict):
@@ -269,8 +352,14 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(store, Hot):
             if operation == ('POST', '/append'):
                 return {'seq': store.append(self.body().get('body'))}
+            if operation == ('POST', '/append-batch'):
+                payload = self.batch_body()
+                return store.append_batch(payload.get('device'), payload.get('id'),
+                                          payload.get('frames'))
             if operation == ('GET', '/export'):
-                return store.export()
+                page = store.export()
+                return {'start': page['start'], 'end': page['end'], 'rows': page['rows'],
+                        'batches': page['batches']}
             if operation == ('POST', '/trim'):
                 body = self.body()
                 return {'cutoff': store.trim(body.get('start'), body.get('end'), body.get('digest'),
@@ -298,7 +387,12 @@ class Handler(BaseHTTPRequestHandler):
         elif isinstance(store, Cold):
             if operation == ('POST', '/ingest'):
                 body = self.body()
-                return store.ingest(body.get('start'), body.get('rows'))
+                return store.ingest(body.get('start'), body.get('rows'),
+                                    body.get('batches'))
+            if operation == ('POST', '/batch-meta'):
+                body = self.body()
+                return {'batches': store.batch_descriptors(
+                    body.get('start'), body.get('end'))}
             if operation == ('POST', '/gc'):
                 body = self.body()
                 return store.gc_expired(body.get('through'), body.get('holds'))
