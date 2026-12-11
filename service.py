@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from storage import (Cold, Conflict, Gone, Hot, PAGE, RESCUE_PACKET_MAX,
-                     address, fingerprint, hold_id, hold_range, position)
+                     ReserveFull, address, fingerprint, hold_id, hold_range,
+                     position)
 from rescue import build_packet, page_count
 
 CUTOVER_TIMEOUT = 30
@@ -39,6 +40,22 @@ def request_bytes(address_, path, payload, timeout=5):
     with urlopen(request, timeout=timeout) as response:
         body = response.read()
     return body, len(data), len(body)
+
+
+def read_http_error(error):
+    """Decode a downstream HTTP error without assuming its body is still open.
+
+    A response object may already be closed by the time the exception reaches
+    this handler, and entering its context manager again raises ValueError.
+    """
+    try:
+        raw = error.read()
+    except (ValueError, OSError):
+        raw = b''
+    try:
+        return json.loads(raw), error.code
+    except (ValueError, json.JSONDecodeError):
+        return {'error': error.reason or 'downstream request failed'}, error.code
 
 
 def uri(start, end):
@@ -77,6 +94,17 @@ class Gateway:
             start, end, rows = page['start'], page['end'], page['rows']
             if not rows:
                 return {'cutoff': start}
+            # A retried archive may find the whole page already confirmed: the
+            # cold commit landed before a kill that lost the receipt, and the
+            # reopened hot store advanced its (possibly emergency-side) cutoff.
+            # Re-ingesting the same page would look like a cold gap, so verify
+            # the durable copy and short-circuit without writing to cold again.
+            confirmed_cutoff, _ = state(self.hot)
+            if confirmed_cutoff >= end:
+                observed = request(cold, uri(start, end))['rows']
+                if observed != rows:
+                    raise Conflict('cold storage did not retain the confirmed prefix')
+                return {'cutoff': confirmed_cutoff}
             expected = fingerprint(rows)
             receipt = request(cold, '/ingest', {'start': start, 'rows': rows,
                                                 'batches': page.get('batches') or []})
@@ -84,18 +112,22 @@ class Gateway:
             if receipt != {'start': start, 'end': end, 'digest': expected} or observed != rows:
                 raise Conflict('cold storage did not return the exported prefix')
         # Trimming outside the archive lock lets an in-flight trim overlap a cutover;
-        # a trim that arrives too late is rejected and advances nothing.
+        # a trim that arrives too late is rejected and advances nothing. While the
+        # maintenance write lock is held, the hot store instead advances its archive
+        # cursor through the emergency side store, which surfaces here as the same
+        # confirmed cutoff. Both cases mean the page is durable in cold storage.
         try:
             return request(self.hot, '/trim', {'start': start, 'end': end, 'digest': expected,
                                                'cold': cold})
         except HTTPError as error:
-            with error:
-                if error.code != 409:
-                    raise
+            read_http_error(error)
+            if error.code != 409:
+                raise
             cutoff, _ = state(self.hot)
             if cutoff < end:
                 raise
-            # A concurrent archive already trimmed this exact page; the data is in cold.
+            # A concurrent archive, or the emergency lock-period trim, already
+            # advanced the confirmed cutoff to the end of this page.
             return {'cutoff': cutoff}
 
     def source_rows(self, cold, start, end):
@@ -183,9 +215,9 @@ class Gateway:
                     installed = request(self.hot, '/route', {'cold': target, 'head': hot_head},
                                         timeout=CUTOVER_TIMEOUT)
                 except HTTPError as error:
-                    with error:
-                        if error.code == 409:
-                            continue
+                    read_http_error(error)
+                    if error.code == 409:
+                        continue
                     raise
                 with self.route_lock:
                     self.cold = installed['cold']
@@ -315,6 +347,8 @@ class Handler(BaseHTTPRequestHandler):
             result, code = self.route(), 200
         except KeyError:
             result, code = {'error': 'unknown endpoint'}, 404
+        except ReserveFull as error:
+            result, code = {'error': str(error)}, 429
         except Gone as error:
             result, code = {'error': str(error)}, 410
         except Conflict as error:
@@ -322,8 +356,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError) as error:
             result, code = {'error': str(error)}, 400
         except HTTPError as error:
-            with error:
-                result, code = json.load(error), error.code
+            result, code = read_http_error(error)
         except (URLError, TimeoutError):
             result, code = {'error': 'storage service unavailable'}, 503
         body = json.dumps(result).encode()
@@ -351,9 +384,8 @@ class Handler(BaseHTTPRequestHandler):
             body, code, content_type = json.dumps(
                 {'error': str(error)}).encode(), 400, 'application/json'
         except HTTPError as error:
-            with error:
-                body, code = error.read(), error.code
-            content_type = 'application/json'
+            payload, code = read_http_error(error)
+            body, content_type = json.dumps(payload).encode(), 'application/json'
         except (URLError, TimeoutError):
             body, code, content_type = json.dumps(
                 {'error': 'storage service unavailable'}).encode(), 503, 'application/json'
@@ -522,7 +554,12 @@ def main():
     parser.add_argument('--rescue')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--capture-reserve', type=int, default=None,
+                        help='emergency append slots kept available while the '
+                             'main SQLite write lock is held (1–64)')
     args = parser.parse_args()
+    if args.capture_reserve is not None and not 1 <= args.capture_reserve <= 64:
+        parser.error('--capture-reserve must be between 1 and 64')
     if args.role == 'restore':
         if not args.cold or not args.rescue:
             parser.error('restore needs --cold and --rescue')
@@ -532,8 +569,10 @@ def main():
         if not args.cold:
             parser.error('gateway needs --cold')
         backend = Gateway(args.target, args.cold)
+    elif args.role == 'hot':
+        backend = Hot(args.target, capture_reserve=args.capture_reserve)
     else:
-        backend = (Hot if args.role == 'hot' else Cold)(args.target)
+        backend = Cold(args.target)
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()

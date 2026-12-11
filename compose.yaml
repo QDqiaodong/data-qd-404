@@ -13,6 +13,8 @@ x-default: &default
 services:
   hot:
     <<: *default
+    # Add --capture-reserve N (1–64) to keep an emergency append channel open
+    # while a maintenance connection holds the main SQLite write lock.
     command: [service.py, hot, /tmp/hot.sqlite, --bind, 0.0.0.0]
   cold:
     <<: *default
