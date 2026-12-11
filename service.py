@@ -9,11 +9,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
-from storage import (Cold, Conflict, Gone, Hot, PAGE, address, fingerprint,
-                     hold_id, hold_range, position)
+from storage import (Cold, Conflict, Gone, Hot, PAGE, RESCUE_PACKET_MAX,
+                     address, fingerprint, hold_id, hold_range, position)
+from rescue import build_packet, page_count
 
 CUTOVER_TIMEOUT = 30
 GC_TIMEOUT = 30
+RESCUE_TRAFFIC_MAX = 64 * 1024
+DIGEST_LEN = 32
 HOLD_PATH_RE = re.compile(r'/holds/([^/]+)\Z')
 HOLD_RECORDS_PATH_RE = re.compile(r'/holds/([^/]+)/records\Z')
 BATCH_PATH_RE = re.compile(r'/batches/([^/]+)/([^/]+)\Z')
@@ -27,6 +30,15 @@ def request(address_, path, payload=None, timeout=5, method=None):
     with urlopen(Request(f'http://{address_}{path}', data=data, method=method),
                  timeout=timeout) as response:
         return json.load(response)
+
+
+def request_bytes(address_, path, payload, timeout=5):
+    """POST JSON and return the raw body together with both body sizes."""
+    data = json.dumps(payload).encode()
+    request = Request(f'http://{address_}{path}', data=data, method='POST')
+    with urlopen(request, timeout=timeout) as response:
+        body = response.read()
+    return body, len(data), len(body)
 
 
 def uri(start, end):
@@ -234,6 +246,39 @@ class Gateway:
                 timeout=GC_TIMEOUT)
         return {'through': committed['through']}
 
+    def rescue_point(self):
+        """Build a portable rescue packet for one confirmed instant of the log.
+
+        The hot snapshot is a single read transaction, so appends, batch commits
+        and archives interleaving around this call never produce a mixed view.
+        Archived bodies never cross the network: only 32-byte page hashes do,
+        which keeps the total gateway<->cold traffic under 64 KiB.
+        """
+        cold = self.current_cold()
+        snapshot = request(self.hot, '/rescue-point', {}, method='POST',
+                           timeout=GC_TIMEOUT)
+        cutoff, head = snapshot['cutoff'], snapshot['head']
+        traffic = 0
+        # The state query proves the routed cold store still covers the trim line.
+        state_url = f'http://{cold}{uri(0, 0)}'
+        with urlopen(Request(state_url, method='GET'), timeout=GC_TIMEOUT) as response:
+            state_body = response.read()
+        traffic += len(state_body)
+        cold_state = json.loads(state_body)
+        cold_head = cold_state['head']
+        if cold_head < cutoff:
+            raise Conflict('routed cold store no longer covers the hot trim line')
+        chain, request_size, response_size = request_bytes(
+            cold, '/page-digests', {'through': cutoff}, timeout=GC_TIMEOUT)
+        traffic += request_size + response_size
+        if traffic > RESCUE_TRAFFIC_MAX or \
+                len(chain) != page_count(cutoff) * DIGEST_LEN:
+            raise Conflict('rescue cold traffic budget exceeded or invalid digest chain')
+        packet = build_packet(snapshot, cold_head, chain)
+        if len(packet) > RESCUE_PACKET_MAX:
+            raise Conflict('rescue packet exceeds 256 KiB')
+        return packet
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -255,6 +300,17 @@ class Handler(BaseHTTPRequestHandler):
                 and BATCH_PATH_RE.fullmatch(urlsplit(self.path).path) is not None:
             self.serve_batch()
             return
+        # Rescue packets and the cold digest chain are raw octet streams rather
+        # than JSON, so they get their own framing path.
+        binary_operation = (self.command, urlsplit(self.path).path)
+        if binary_operation == ('POST', '/page-digests') and \
+                isinstance(self.server.backend, Cold):
+            self.serve_binary()
+            return
+        if binary_operation == ('POST', '/rescue-point') and \
+                isinstance(self.server.backend, (Hot, Gateway)):
+            self.serve_binary()
+            return
         try:
             result, code = self.route(), 200
         except KeyError:
@@ -273,6 +329,44 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(result).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def serve_binary(self):
+        # route() is called exactly once: it consumes the request body, so a
+        # second call would block waiting for bytes that are already gone.
+        try:
+            result = self.route()
+        except KeyError:
+            body, code, content_type = json.dumps(
+                {'error': 'unknown endpoint'}).encode(), 404, 'application/json'
+        except Gone as error:
+            body, code, content_type = json.dumps(
+                {'error': str(error)}).encode(), 410, 'application/json'
+        except Conflict as error:
+            body, code, content_type = json.dumps(
+                {'error': str(error)}).encode(), 409, 'application/json'
+        except (ValueError, RecursionError) as error:
+            body, code, content_type = json.dumps(
+                {'error': str(error)}).encode(), 400, 'application/json'
+        except HTTPError as error:
+            with error:
+                body, code = error.read(), error.code
+            content_type = 'application/json'
+        except (URLError, TimeoutError):
+            body, code, content_type = json.dumps(
+                {'error': 'storage service unavailable'}).encode(), 503, 'application/json'
+        else:
+            # The hot store answers with a JSON snapshot; the gateway answers
+            # with a fully framed binary rescue packet.
+            if isinstance(result, dict):
+                body, content_type = json.dumps(result).encode(), 'application/json'
+            else:
+                body, content_type = result, 'application/octet-stream'
+            code = 200
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -375,6 +469,8 @@ class Handler(BaseHTTPRequestHandler):
             if operation == ('POST', '/retention'):
                 body = self.body()
                 return store.set_retention(body.get('through'))
+            if operation == ('POST', '/rescue-point'):
+                return store.rescue_point()
             match = HOLD_PATH_RE.fullmatch(url.path)
             if match is not None and self.command in ('GET', 'DELETE'):
                 hid = unquote(match.group(1))
@@ -396,6 +492,8 @@ class Handler(BaseHTTPRequestHandler):
             if operation == ('POST', '/gc'):
                 body = self.body()
                 return store.gc_expired(body.get('through'), body.get('holds'))
+            if operation == ('POST', '/page-digests'):
+                return store.page_digests(self.body().get('through'))
         elif isinstance(store, Gateway):
             if operation == ('POST', '/holds'):
                 return store.register_hold(self.body())
@@ -411,17 +509,25 @@ class Handler(BaseHTTPRequestHandler):
                 return store.cutover(self.body().get('cold'))
             if operation == ('POST', '/archive'):
                 return store.archive()
+            if operation == ('POST', '/rescue-point'):
+                return store.rescue_point()
         raise KeyError(url.path)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('role', choices=('hot', 'cold', 'gateway'))
+    parser.add_argument('role', choices=('hot', 'cold', 'gateway', 'restore'))
     parser.add_argument('target')
     parser.add_argument('--cold')
+    parser.add_argument('--rescue')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
+    if args.role == 'restore':
+        if not args.cold or not args.rescue:
+            parser.error('restore needs --cold and --rescue')
+        from rescue import run_restore
+        raise SystemExit(run_restore(args.target, args.cold, args.rescue))
     if args.role == 'gateway':
         if not args.cold:
             parser.error('gateway needs --cold')

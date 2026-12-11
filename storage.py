@@ -10,12 +10,22 @@ PAGE = 32
 MAX_SEQ = 2**63 - 2
 MAX_HOLDS = 16
 MAX_BATCH_FRAMES = 2048
+# Rescue points only support legacy logs that predate the expiry boundary and
+# stay small enough for one portable packet.
+RESCUE_MAX_SEQ = 32768
+RESCUE_MAX_BATCHES = 128
+RESCUE_MAX_RECORDS = 128
+RESCUE_PACKET_MAX = 256 * 1024
 HOLD_ID_RE = re.compile(r'[a-z0-9-]{1,48}\Z')
 BATCH_KEY_RE = re.compile(r'[a-z0-9-]{1,48}\Z')
 
 
 class Conflict(ValueError):
     pass
+
+
+class BatchInProgress(Conflict):
+    """A rescue snapshot would split a registered batch across the trim line."""
 
 
 class Gone(Exception):
@@ -294,6 +304,71 @@ class Hot(Partition):
                                (cutoff, end))]
             return {'start': cutoff, 'end': end, 'rows': rows, 'batches': descriptors}
 
+    def rescue_point(self):
+        """Snapshot the confirmed log at one instant for an offline rescue packet.
+
+        Only whole batches are accepted: a batch whose frames straddle the trim
+        line would be unprovable after the hot disk is lost, so such a state is
+        refused with 409 instead of shipping a split batch.
+        """
+        with self.transaction() as db:
+            cutoff, head = self.state(db)
+            if self.retention_through(db) > 0:
+                raise Conflict('rescue points are rejected once retention has advanced')
+            if head > RESCUE_MAX_SEQ:
+                raise Conflict('rescue points support at most 32768 confirmed sequences')
+            batches = [dict(device=row[0], id=row[1], first_seq=row[2],
+                            last_seq=row[3], digest=row[4])
+                       for row in db.execute(
+                           'SELECT device,id,first_seq,last_seq,digest FROM batches '
+                           'ORDER BY last_seq')]
+            if len(batches) > RESCUE_MAX_BATCHES:
+                raise Conflict('rescue points support at most 128 registered batches')
+            holds = [{'id': row[0], 'start': row[1], 'end': row[2]}
+                     for row in db.execute('SELECT id,start,end FROM holds ORDER BY rowid')]
+            rows = self.rows(db, cutoff, head)
+            if len(rows) > RESCUE_MAX_RECORDS:
+                raise Conflict('rescue points support at most 128 untrimmed records')
+            for descriptor in batches:
+                first, last = descriptor['first_seq'], descriptor['last_seq']
+                if first <= cutoff < last:
+                    raise BatchInProgress('a batch spans the trim line; rescue only accepts '
+                                          'whole batches')
+            return {'cutoff': cutoff, 'head': head, 'rows': rows,
+                    'batches': batches, 'holds': holds}
+
+    @classmethod
+    def create_restored(cls, path, snapshot, effective_cutoff, cold_address, cold_head):
+        """Build a brand new writable hot store from a verified rescue snapshot.
+
+        The caller has already proven every candidate-cold body; this method only
+        materializes the database. Records at or below the effective cutoff live
+        in the routed cold store, so only rows above it are inserted here.
+        """
+        position(effective_cutoff)
+        address(cold_address)
+        position(cold_head)
+        cutoff, head = snapshot['cutoff'], snapshot['head']
+        if not cutoff <= effective_cutoff <= head:
+            raise ValueError('restored cutoff must stay between the rescue cutoff and head')
+        with closing(sqlite3.connect(path)) as bootstrap:
+            bootstrap.execute('PRAGMA journal_mode=WAL')
+        hot = cls(path)
+        with hot.transaction(writer=True) as db:
+            db.execute('UPDATE state SET cutoff=?, head=?', (effective_cutoff, head))
+            if cutoff < cold_head:
+                db.execute('INSERT INTO route VALUES(1,?,?)', (cold_address, cold_head))
+            db.executemany('INSERT INTO records VALUES(?,?)',
+                           (row for row in snapshot['rows'] if row[0] > effective_cutoff))
+            db.executemany('INSERT INTO batches VALUES(?,?,?,?,?)',
+                           ((descriptor['device'], descriptor['id'], descriptor['first_seq'],
+                             descriptor['last_seq'], descriptor['digest'])
+                            for descriptor in snapshot['batches']))
+            db.executemany('INSERT INTO holds(id,start,end) VALUES(?,?,?)',
+                           ((hold['id'], hold['start'], hold['end']) for hold in snapshot['holds']))
+            db.execute('INSERT INTO retention(id,through) VALUES(1,0)')
+        return hot
+
     def trim(self, start, end, checksum, cold=None):
         position(start)
         position(end)
@@ -371,6 +446,30 @@ class Cold(Partition):
             return first, last
         finally:
             db.close()
+
+    def page_digests(self, through):
+        """One SHA-256 digest per 32-row page ending at or below ``through``.
+
+        The final page may be partial when ``through`` is not page aligned. The
+        chain is returned as raw 32-byte hashes, so authenticating a fully
+        archived legacy prefix costs only one byte per sequence over HTTP
+        instead of re-sending every archived body.
+        """
+        position(through)
+        with self.transaction() as db:
+            _, head = self.state(db)
+            if through > head:
+                raise ValueError('digest request passes the cold head')
+            pieces = []
+            start = 0
+            while start < through:
+                end = min(start + PAGE, through)
+                rows = self.rows(db, start, end)
+                if len(rows) != end - start:
+                    raise Conflict('cold store has a gap in its archived prefix')
+                pieces.append(bytes.fromhex(fingerprint(rows)))
+                start = end
+            return b''.join(pieces)
 
     def batch_descriptors(self, start, end):
         """Batch descriptors whose final frame lives inside the page ``(start,end]``."""
