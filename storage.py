@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
+import uuid
 from contextlib import closing, contextmanager, nullcontext as _nullcontext
 
 PAGE = 32
@@ -41,6 +43,10 @@ class Gone(Exception):
 
 class ReserveFull(Exception):
     """Every emergency capture slot is occupied by an un-archived record."""
+
+
+class ServiceUnavailable(Exception):
+    """A read must be refused because an unresolved isolation group covers it."""
 
 
 def position(value):
@@ -138,8 +144,21 @@ class Partition:
             device TEXT NOT NULL, id TEXT NOT NULL,
             first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL,
             digest TEXT NOT NULL, PRIMARY KEY(device, id));
+        CREATE TABLE IF NOT EXISTS repairs(
+            id TEXT PRIMARY KEY, packet BLOB NOT NULL, status TEXT NOT NULL,
+            created_seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS repair_segments(
+            repair_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+            PRIMARY KEY(repair_id, start));
+        CREATE TABLE IF NOT EXISTS repair_received(
+            repair_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+            PRIMARY KEY(repair_id, start));
+        CREATE TABLE IF NOT EXISTS repair_staging(
+            repair_id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL,
+            PRIMARY KEY(repair_id, seq));
     '''
-    TABLES = ('state', 'records', 'route', 'holds', 'retention', 'batches')
+    TABLES = ('state', 'records', 'route', 'holds', 'retention', 'batches',
+              'repairs', 'repair_segments', 'repair_received', 'repair_staging')
 
     def __init__(self, path):
         self.path = path
@@ -206,6 +225,24 @@ class Partition:
         with self.transaction() as db:
             cutoff, head = self.state(db)
             return {'cutoff': cutoff, 'head': head, 'rows': self.rows(db, start, end)}
+
+    @staticmethod
+    def blocked_intervals(db):
+        """Active isolation segments, ordered by sequence, as ``[start, end]``.
+
+        Only an unresolved repair keeps its group active: the moment a group is
+        restored in place it stops blocking reads, independently of whether the
+        cold ``head`` cursor still spans those sequences.
+        """
+        return [[row[0], row[1]] for row in db.execute(
+            'SELECT s.start, s.end FROM repair_segments AS s '
+            'JOIN repairs AS r ON r.id = s.repair_id WHERE r.status = ? '
+            'ORDER BY s.start', ('active',))]
+
+    @staticmethod
+    def touches_blocked(start, end, blocked):
+        return any(start < block_end and block_start < end
+                   for block_start, block_end in blocked)
 
     def route(self):
         with self.transaction() as db:
@@ -685,6 +722,175 @@ class Hot(Partition):
 
 
 class Cold(Partition):
+    def __init__(self, path):
+        super().__init__(path)
+        # Only one repair may fetch from a backup at a time; a second concurrent
+        # repair is refused with 409 rather than queued. The audit lock serializes
+        # group creation so concurrent audits never race on the single open group
+        # or contend on the SQLite write lock. Both locks are in-memory, so a
+        # forcibly killed process reopens with no operation in flight while every
+        # durable isolation and staging decision survives.
+        self.repair_lock = threading.Lock()
+        self.audit_lock = threading.Lock()
+
+    def read(self, start, end):
+        position(start)
+        position(end)
+        if not 0 <= end - start <= PAGE:
+            raise ValueError('requested range exceeds page size')
+        with self.transaction() as db:
+            cutoff, head = self.state(db)
+            blocked = self.blocked_intervals(db)
+            if end > start and self.touches_blocked(start, end, blocked):
+                # Never leak a fragment of an isolated page: answer 503 before
+                # any body is read out of the damaged store.
+                raise ServiceUnavailable('range is isolated pending an in-place repair')
+            return {'cutoff': cutoff, 'head': head,
+                    'rows': self.rows(db, start, end), 'blocked': blocked}
+
+    def audit(self, packet):
+        """Audit the current cold store against an independently kept packet.
+
+        Repeated submission of the exact packet behind the one outstanding
+        (unrepaired) isolation group replays that group; a different packet is
+        409 while the group stays open. A packet whose evidence fully matches
+        the store creates no group and answers with a null id.
+        """
+        from audit import packet_evidence
+        evidence = packet_evidence(packet)
+        with self.audit_lock:
+            with self.transaction() as db:
+                _, head = self.state(db)
+                if evidence.head > head:
+                    # The cut line must be fully inside the current cold store.
+                    raise Conflict('packet cut line passes the cold head')
+                existing = db.execute(
+                    'SELECT id, packet FROM repairs WHERE status=?', ('active',)).fetchone()
+                if existing is not None:
+                    if existing[1] == bytes(packet):
+                        rid = existing[0]
+                        blocked = self.blocked_intervals(db)
+                        return {'id': rid, 'blocked': blocked}
+                    raise Conflict('an unresolved isolation group is already in place')
+                blocked = self._detect_blocked(db, evidence)
+                if not blocked:
+                    return {'id': None, 'blocked': []}
+                rid = uuid.uuid4().hex
+                created = db.execute(
+                    'SELECT COALESCE(MAX(created_seq),0) FROM repairs').fetchone()[0]
+                # Only the most recent completed id is retained; opening a new
+                # active group retires every previously completed one.
+                db.execute("DELETE FROM repairs WHERE status='done'")
+                db.execute('INSERT INTO repairs(id,packet,status,created_seq) VALUES(?,?,?,?)',
+                           (rid, bytes(packet), 'active', created + 1))
+                for block_start, block_end in blocked:
+                    db.execute('INSERT INTO repair_segments(repair_id,start,end) VALUES(?,?,?)',
+                               (rid, block_start, block_end))
+        return {'id': rid, 'blocked': blocked}
+
+    @staticmethod
+    def _evidence(packet):
+        # Imported lazily so storage stays usable on its own and the audit
+        # module's rescue dependency only loads when an audit actually runs.
+        from audit import packet_evidence
+        return packet_evidence(packet)
+
+    def _detect_blocked(self, db, evidence):
+        """Return the 32-aligned evidence segments that do not verify today."""
+        blocked = []
+        for start, end in evidence.segments:
+            rows = self.rows(db, start, end)
+            if not evidence.verify_rows(start, end, rows):
+                blocked.append([start, end])
+        return blocked
+
+    def repair_status(self, rid):
+        with self.transaction() as db:
+            row = db.execute('SELECT status FROM repairs WHERE id=?', (rid,)).fetchone()
+            if row is None:
+                raise KeyError(rid)
+            blocked = [[r[0], r[1]] for r in db.execute(
+                'SELECT start,end FROM repair_segments WHERE repair_id=? ORDER BY start',
+                (rid,))]
+            received = [[r[0], r[1]] for r in db.execute(
+                'SELECT start,end FROM repair_received WHERE repair_id=? ORDER BY start',
+                (rid,))]
+            if row[0] == 'done':
+                blocked = []
+            return {'id': rid, 'blocked': blocked, 'received': received}
+
+    def repair(self, rid, source):
+        """Fold backup pages into the open group and restore it when complete."""
+        from audit import ReplicaUnavailable, fetch_replica_rows
+        status = self.repair_status(rid)
+        # A completed repair only needs to replay its original success; only the
+        # most recent completed id is retained, so an unknown id already 404'd.
+        if not status['blocked'] and status['received']:
+            return {'id': rid}
+        if not self.repair_lock.acquire(blocking=False):
+            raise Conflict('another repair is already in progress')
+        try:
+            with self.transaction() as db:
+                group = db.execute(
+                    'SELECT packet,status FROM repairs WHERE id=?', (rid,)).fetchone()
+                if group is None:
+                    raise KeyError(rid)
+                if group[1] != 'active':
+                    return {'id': rid}
+                evidence = self._evidence(group[0])
+                missing = [[r[0], r[1]] for r in db.execute(
+                    'SELECT start,end FROM repair_segments WHERE repair_id=? '
+                    'AND start NOT IN (SELECT start FROM repair_received WHERE repair_id=?) '
+                    'ORDER BY start', (rid, rid))]
+            # Each segment is fetched and verified on its own, and a confirmed
+            # segment is committed to staging before the next one is requested,
+            # so an interruption never asks the backup to repeat confirmed work.
+            for start, end in missing:
+                rows = fetch_replica_rows(source, start, end)
+                if not evidence.verify_rows(start, end, rows):
+                    raise Conflict('backup page does not match the packet evidence')
+                with self.transaction(writer=True) as db:
+                    db.executemany(
+                        'INSERT INTO repair_staging(repair_id,seq,body) VALUES(?,?,?) '
+                        'ON CONFLICT(repair_id,seq) DO UPDATE SET body=excluded.body',
+                        ((rid, seq, body) for seq, body in rows))
+                    db.execute(
+                        'INSERT INTO repair_received(repair_id,start,end) VALUES(?,?,?) '
+                        'ON CONFLICT(repair_id,start) DO UPDATE SET end=excluded.end',
+                        (rid, start, end))
+            return self._complete_repair(rid)
+        except ReplicaUnavailable as error:
+            raise ServiceUnavailable(str(error))
+        finally:
+            self.repair_lock.release()
+
+    def _complete_repair(self, rid):
+        """Restore every staged page at its original address in one transaction.
+
+        The damaged rows are replaced and the group marked complete atomically,
+        so a crash either leaves the whole group isolated or restores all of it;
+        no partially repaired segment is ever published. Older completed groups
+        are pruned because only the most recent finished id needs replay.
+        """
+        with self.transaction(writer=True) as db:
+            outstanding = db.execute(
+                'SELECT COUNT(*) FROM repair_segments WHERE repair_id=? AND start NOT IN '
+                '(SELECT start FROM repair_received WHERE repair_id=?)',
+                (rid, rid)).fetchone()[0]
+            if outstanding:
+                raise Conflict('repair group still has unconfirmed segments')
+            staged = [list(row) for row in db.execute(
+                'SELECT seq,body FROM repair_staging WHERE repair_id=? ORDER BY seq', (rid,))]
+            db.executemany(
+                'INSERT INTO records(seq,body) VALUES(?,?) '
+                'ON CONFLICT(seq) DO UPDATE SET body=excluded.body', staged)
+            db.execute("UPDATE repairs SET status='done' WHERE id=?", (rid,))
+            # Keep only this completed group for status queries and replay.
+            db.execute("DELETE FROM repairs WHERE status='done' AND id<>?", (rid,))
+            for table in ('repair_segments', 'repair_received', 'repair_staging'):
+                db.execute(f'DELETE FROM {table} WHERE repair_id<>?', (rid,))
+        return {'id': rid}
+
     def ingest(self, start, rows, batches=None):
         position(start)
         if not isinstance(rows, list) or not 1 <= len(rows) <= PAGE:
@@ -697,11 +903,25 @@ class Cold(Partition):
         end = start + len(rows)
         with self.transaction(writer=True) as db:
             _, head = self.state(db)
+            blocked = self.blocked_intervals(db)
+            isolated = self.touches_blocked(start, end, blocked)
             prior = self.rows(db, start, min(end, head))
             overlap = max(0, min(end, head) - start)
-            if start > head or prior != rows[:overlap]:
-                raise Conflict('cold prefix has a gap or divergent records')
-            db.executemany('INSERT INTO records VALUES(?,?)', rows[overlap:])
+            if isolated:
+                # An archive page may legitimately extend a short, isolated page
+                # (the gateway keeps appending while the group is open). The hot
+                # export is still the confirmed log, so upsert its rows instead of
+                # rejecting the damaged prefix; the isolation itself is untouched
+                # and reads keep answering 503 until the staged repair completes.
+                if start > head:
+                    raise Conflict('cold prefix has a gap')
+                db.executemany(
+                    'INSERT INTO records(seq,body) VALUES(?,?) '
+                    'ON CONFLICT(seq) DO UPDATE SET body=excluded.body', rows)
+            else:
+                if start > head or prior != rows[:overlap]:
+                    raise Conflict('cold prefix has a gap or divergent records')
+                db.executemany('INSERT INTO records VALUES(?,?)', rows[overlap:])
             db.execute('UPDATE state SET head=?', (max(head, end),))
             for descriptor in descriptors:
                 if not (start < descriptor['last_seq'] <= end):
@@ -734,6 +954,11 @@ class Cold(Partition):
                                (first, last)).fetchone()[0]
             if count != last - first + 1:
                 return None
+            # A batch overlapping an unresolved isolation group must not leak any
+            # original fragment: refuse the whole stream with 503 until restored.
+            blocked = self.blocked_intervals(db)
+            if self.touches_blocked(first - 1, last, blocked):
+                raise ServiceUnavailable('batch range is isolated pending a repair')
             return first, last
         finally:
             db.close()

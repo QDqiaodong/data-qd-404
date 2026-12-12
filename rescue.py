@@ -67,6 +67,13 @@ def load_packet(path):
             raw = handle.read()
     except OSError as error:
         raise CorruptPacket(f'cannot read rescue packet: {error}')
+    return parse_packet(raw)
+
+
+def parse_packet(raw):
+    """Validate an in-memory rescue packet the same way ``load_packet`` does."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise CorruptPacket('rescue packet must be an octet stream')
     if len(raw) < HEADER.size + DIGEST_LEN:
         raise CorruptPacket('rescue packet is truncated')
     prefix, checksum = raw[:-DIGEST_LEN], raw[-DIGEST_LEN:]

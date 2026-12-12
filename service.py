@@ -9,9 +9,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
+from rescue import CorruptPacket
 from storage import (Cold, Conflict, Gone, Hot, PAGE, RESCUE_PACKET_MAX,
-                     ReserveFull, address, fingerprint, hold_id, hold_range,
-                     position)
+                     ReserveFull, ServiceUnavailable, address, fingerprint,
+                     hold_id, hold_range, position)
 from rescue import build_packet, page_count
 
 CUTOVER_TIMEOUT = 30
@@ -21,6 +22,7 @@ DIGEST_LEN = 32
 HOLD_PATH_RE = re.compile(r'/holds/([^/]+)\Z')
 HOLD_RECORDS_PATH_RE = re.compile(r'/holds/([^/]+)/records\Z')
 BATCH_PATH_RE = re.compile(r'/batches/([^/]+)/([^/]+)\Z')
+COLD_REPAIR_PATH_RE = re.compile(r'/cold-repairs/([^/]+)\Z')
 MAX_BATCH_BODY = 4 * 1024 * 1024
 
 
@@ -108,9 +110,23 @@ class Gateway:
             expected = fingerprint(rows)
             receipt = request(cold, '/ingest', {'start': start, 'rows': rows,
                                                 'batches': page.get('batches') or []})
-            observed = request(cold, uri(start, end))['rows']
-            if receipt != {'start': start, 'end': end, 'digest': expected} or observed != rows:
+            if receipt != {'start': start, 'end': end, 'digest': expected}:
                 raise Conflict('cold storage did not return the exported prefix')
+            try:
+                observed = request(cold, uri(start, end))['rows']
+            except HTTPError as error:
+                read_http_error(error)
+                if error.code != 503:
+                    raise
+                # An archive page extending an isolated (blocked) page is held by
+                # the cold store but cannot be read back until the repair lands;
+                # the ingest receipt above already proves the durable write.
+                state_resp = request(cold, uri(0, 0))
+                if not self._intersects(start, end, state_resp.get('blocked') or []):
+                    raise
+            else:
+                if observed != rows:
+                    raise Conflict('cold storage did not retain the exported prefix')
         # Trimming outside the archive lock lets an in-flight trim overlap a cutover;
         # a trim that arrives too late is rejected and advances nothing. While the
         # maintenance write lock is held, the hot store instead advances its archive
@@ -232,6 +248,17 @@ class Gateway:
         archived = request(cold, uri(start, min(end, cutoff)))['rows'] if start < cutoff else []
         return archived + snapshot['rows']
 
+    def cold_blocked(self, cold):
+        """Active isolation segments on the routed cold store, ordered by seq."""
+        # The state query is the cheap (0,0] read; cold enforces isolation there
+        # too, but (0,0] never intersects a segment so it always answers.
+        return request(cold, uri(0, 0)).get('blocked') or []
+
+    @staticmethod
+    def _intersects(start, end, blocked):
+        return any(start < block_end and block_start < end
+                   for block_start, block_end in blocked)
+
     def read(self, start, end):
         snapshot = request(self.hot, uri(start, end))
         through = snapshot.get('retention') or 0
@@ -239,6 +266,13 @@ class Gateway:
         # live records or an active investigation covers the expired ones.
         if end > start and start < through:
             raise Gone(f'records up to sequence {through} have expired')
+        cold = snapshot.get('cold') or self.current_cold()
+        blocked = self.cold_blocked(cold)
+        if end > start and self._intersects(start, end, blocked):
+            # The cold store enforces the same rule; checking here as well keeps
+            # a fully hot (untrimmed) damaged range from leaking through the
+            # gateway and guarantees no original fragment is ever returned.
+            raise ServiceUnavailable('range is isolated pending an in-place repair')
         rows = self.fetch_rows(start, end, snapshot)
         if [row[0] for row in rows] != list(range(start + 1, min(end, snapshot['head']) + 1)):
             raise Conflict('hot and cold range is incomplete')
@@ -255,6 +289,10 @@ class Gateway:
     def hold_records(self, hid):
         hold = request(self.hot, '/holds/' + quote(hid, safe=''), timeout=GC_TIMEOUT)
         start, end = hold['start'], hold['end']
+        cold = self.current_cold()
+        blocked = self.cold_blocked(cold)
+        if self._intersects(start, end, blocked):
+            raise ServiceUnavailable('investigation range is isolated pending a repair')
         rows = self.fetch_rows(start, end)
         if [row[0] for row in rows] != list(range(start + 1, end + 1)):
             raise Conflict('investigation range is incomplete')
@@ -343,12 +381,18 @@ class Handler(BaseHTTPRequestHandler):
                 isinstance(self.server.backend, (Hot, Gateway)):
             self.serve_binary()
             return
+        if binary_operation == ('POST', '/cold-audit') and \
+                isinstance(self.server.backend, Cold):
+            self.serve_binary()
+            return
         try:
             result, code = self.route(), 200
         except KeyError:
             result, code = {'error': 'unknown endpoint'}, 404
         except ReserveFull as error:
             result, code = {'error': str(error)}, 429
+        except ServiceUnavailable as error:
+            result, code = {'error': str(error)}, 503
         except Gone as error:
             result, code = {'error': str(error)}, 410
         except Conflict as error:
@@ -374,13 +418,16 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError:
             body, code, content_type = json.dumps(
                 {'error': 'unknown endpoint'}).encode(), 404, 'application/json'
+        except ServiceUnavailable as error:
+            body, code, content_type = json.dumps(
+                {'error': str(error)}).encode(), 503, 'application/json'
         except Gone as error:
             body, code, content_type = json.dumps(
                 {'error': str(error)}).encode(), 410, 'application/json'
         except Conflict as error:
             body, code, content_type = json.dumps(
                 {'error': str(error)}).encode(), 409, 'application/json'
-        except (ValueError, RecursionError) as error:
+        except (CorruptPacket, ValueError, RecursionError) as error:
             body, code, content_type = json.dumps(
                 {'error': str(error)}).encode(), 400, 'application/json'
         except HTTPError as error:
@@ -417,6 +464,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        except ServiceUnavailable as error:
+            body = json.dumps({'error': str(error)}).encode()
+            self.send_response(503)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         except (ValueError, RecursionError) as error:
             body = json.dumps({'error': str(error)}).encode()
             self.send_response(400)
@@ -445,6 +500,17 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError('expected request object')
         return data
+
+    def raw_packet(self):
+        # Cold audits carry the same self-contained application/octet-stream
+        # rescue packet as /rescue-point, with the same 256 KiB ceiling.
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            raise CorruptPacket('invalid request length')
+        if not 1 <= length <= RESCUE_PACKET_MAX:
+            raise CorruptPacket('rescue packet exceeds the supported size')
+        return self.rfile.read(length)
 
     def batch_body(self):
         try:
@@ -526,6 +592,17 @@ class Handler(BaseHTTPRequestHandler):
                 return store.gc_expired(body.get('through'), body.get('holds'))
             if operation == ('POST', '/page-digests'):
                 return store.page_digests(self.body().get('through'))
+            if operation == ('POST', '/cold-audit'):
+                return store.audit(self.raw_packet())
+            repair_match = COLD_REPAIR_PATH_RE.fullmatch(url.path)
+            if repair_match is not None:
+                rid = unquote(repair_match.group(1))
+                if self.command == 'GET':
+                    return store.repair_status(rid)
+                if self.command == 'POST':
+                    payload = self.body()
+                    return store.repair(rid, payload.get('source'))
+                raise KeyError(url.path)
         elif isinstance(store, Gateway):
             if operation == ('POST', '/holds'):
                 return store.register_hold(self.body())
